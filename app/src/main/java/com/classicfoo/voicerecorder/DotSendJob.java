@@ -16,6 +16,8 @@ public class DotSendJob extends JobService {
     static final Object LOCK=new Object();
     static volatile boolean active=false;
     static volatile String progress="";
+    private static final AtomicBoolean polling=new AtomicBoolean(false);
+    private static volatile long nextPoll=0;
     private AtomicBoolean cancelled; private Thread thread;
     static File folder(Context c){File f=new File(c.getFilesDir(),"dot-outbox");if(!f.exists())f.mkdirs();return f;}
     static final class Batch{
@@ -32,7 +34,24 @@ public class DotSendJob extends JobService {
         Batch b=new Batch();b.id=UUID.randomUUID().toString();b.created=System.currentTimeMillis();
         for(String id:clips){if(!pending(c,id)&&ClipStore.read(c,id)!=null)b.clips.add(id);}
         if(b.clips.isEmpty())throw new IOException("Already queued");
-        save(c,b);schedule(c);
+        save(c,b);for(String id:b.clips)ClipStore.beginDot(c,id,promptId(b,id),b.created);schedule(c);
+    }
+    static String promptId(Batch b,String id){return UUID.nameUUIDFromBytes((b.id+":"+id).getBytes(StandardCharsets.UTF_8)).toString();}
+    // Poll only while the Recorder UI is visible; server completion time is durable.
+    static void pollReceipts(Context c,List<ClipStore.Clip> clips){
+        if(!configured(c)||android.os.SystemClock.elapsedRealtime()<nextPoll||!polling.compareAndSet(false,true))return;
+        ArrayList<ClipStore.Clip> waiting=new ArrayList<>();
+        for(ClipStore.Clip v:clips)if(ClipStore.valid(v.dotPromptId)&&("queued".equals(v.dotState)||"processing".equals(v.dotState)))waiting.add(v);
+        if(waiting.isEmpty()){polling.set(false);return;}
+        Context app=c.getApplicationContext();
+        new Thread(()->{try{
+            AtomicBoolean stop=new AtomicBoolean(false);
+            for(ClipStore.Clip v:waiting){
+                JSONObject receipt=api(app,"GET","/api/dot-inbox/"+v.dotPromptId,null,stop);
+                if("missing".equals(receipt.optString("status")))ClipStore.dotUnknown(app,v.id,v.dotPromptId);
+                else ClipStore.dotReceipt(app,v.id,v.dotPromptId,receipt);
+            }
+        }catch(Exception ignored){}finally{nextPoll=android.os.SystemClock.elapsedRealtime()+4000;polling.set(false);}},"dot-receipts").start();
     }
     static void schedule(Context c){
         if(!configured(c)||active)return;
@@ -41,7 +60,7 @@ public class DotSendJob extends JobService {
         boolean queued=false;for(Batch b:list(c))if("queued".equals(b.status)){queued=true;break;}
         if(queued)js.schedule(new JobInfo.Builder(JOB,new ComponentName(c,DotSendJob.class)).setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY).setPersisted(true).setBackoffCriteria(30000,JobInfo.BACKOFF_POLICY_EXPONENTIAL).build());
     }
-    static void retry(Context c){for(Batch b:list(c))if("failed".equals(b.status))try{b.status="queued";b.error="";save(c,b);}catch(Exception ignored){}schedule(c);}
+    static void retry(Context c){for(Batch b:list(c))if("failed".equals(b.status))try{b.status="queued";b.error="";save(c,b);for(String id:b.clips)ClipStore.beginDot(c,id,promptId(b,id),b.created);}catch(Exception ignored){}schedule(c);}
     static void cancelFailed(Context c){synchronized(LOCK){for(Batch b:list(c))if("failed".equals(b.status))new AtomicFile(file(c,b.id)).delete();}}
     static String status(Context c){int count=0,failed=0;String error="";for(Batch b:list(c)){count+=b.clips.size();if("failed".equals(b.status)){failed++;error=b.error;}}if(count==0)return "";return failed>0?error+" · Retry or clear failed sends":active&&!progress.isEmpty()?progress:count+" prompt(s) waiting to send to Big Mac";}
     @Override public boolean onStartJob(JobParameters p){
@@ -52,17 +71,17 @@ public class DotSendJob extends JobService {
                 try{deliver(b,stop);}catch(Exception e){if(stop.get())break;
                     String msg=e instanceof IOException&&e.getMessage()!=null?e.getMessage():"Couldn't send recording. Originals retained.";
                     boolean permanent=msg.contains("token")||msg.contains("4 hours")||msg.contains("no longer exists")||msg.contains("too long")||msg.contains("too large")||msg.contains("No readable speech")||msg.contains("Could not transcribe")||msg.contains("Inbox rejected");
-                    b.status=permanent?"failed":"queued";b.error=msg;try{save(this,b);}catch(Exception ignored){}if(!permanent){retry=true;break;}
+                    b.status=permanent?"failed":"queued";b.error=msg;try{save(this,b);if(permanent)for(String id:b.clips)ClipStore.dotFailed(this,id,promptId(b,id));}catch(Exception ignored){}if(!permanent){retry=true;break;}
                 }
             }
         }finally{active=false;progress="";if(!stop.get()){if(!retry)for(Batch b:list(this))if("queued".equals(b.status)){retry=true;break;}jobFinished(p,retry);}}},"direct-dot-inbox");thread.start();return true;
     }
     @Override public boolean onStopJob(JobParameters p){if(cancelled!=null)cancelled.set(true);if(thread!=null)thread.interrupt();active=false;return true;}
-    private JSONObject api(String method,String path,JSONObject body,AtomicBoolean stop)throws Exception{
+    private static JSONObject api(Context context,String method,String path,JSONObject body,AtomicBoolean stop)throws Exception{
         if(stop.get())throw new InterruptedIOException();
         HttpURLConnection c=(HttpURLConnection)new URL(TitleJob.BASE+path).openConnection();
         c.setInstanceFollowRedirects(false);c.setConnectTimeout(15000);c.setReadTimeout(30000);c.setRequestMethod(method);
-        c.setRequestProperty("Authorization","Bearer "+TitleJob.prefs(this).getString("title_token","").trim());c.setRequestProperty("User-Agent","ClassicfooVoiceRecorder/1.2");c.setRequestProperty("Accept","application/json");
+        c.setRequestProperty("Authorization","Bearer "+TitleJob.prefs(context).getString("title_token","").trim());c.setRequestProperty("User-Agent","ClassicfooVoiceRecorder/1.4");c.setRequestProperty("Accept","application/json");
         try{
             if(body!=null){byte[] b=body.toString().getBytes(StandardCharsets.UTF_8);if(b.length>450000)throw new IOException("Batch is too long. Select fewer recordings.");c.setDoOutput(true);c.setFixedLengthStreamingMode(b.length);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(b);}}
             int code=c.getResponseCode();if(code==404)return new JSONObject().put("status","missing");
@@ -74,15 +93,24 @@ public class DotSendJob extends JobService {
         }finally{c.disconnect();}
     }
     private void deliver(Batch b,AtomicBoolean stop)throws Exception{
-        JSONObject existing=api("GET","/api/dot-inbox/"+b.id,null,stop);
-        if(!"missing".equals(existing.optString("status"))&&b.id.equals(existing.optString("id"))){complete(b);return;}
+        JSONObject existing=api(this,"GET","/api/dot-inbox/"+b.id,null,stop);
+        if(!"missing".equals(existing.optString("status"))&&b.id.equals(existing.optString("id"))){
+            JSONArray children=existing.optJSONArray("children");
+            if(children!=null&&children.length()==b.clips.size())for(int i=0;i<b.clips.size();i++){
+                String id=b.clips.get(i),child=children.getString(i);
+                ClipStore.beginDot(this,id,child,b.created);
+                ClipStore.dotReceipt(this,id,child,api(this,"GET","/api/dot-inbox/"+child,null,stop));
+            }
+            complete(b);return;
+        }
         TranscriptClient transcriber=new TranscriptClient(this,stop);
         for(int i=0;i<b.clips.size();i++){
             if(stop.get())throw new InterruptedIOException();
             ClipStore.Clip v=ClipStore.read(this,b.clips.get(i));if(v==null)throw new IOException("A recording no longer exists.");
-            String promptId=UUID.nameUUIDFromBytes((b.id+":"+v.id).getBytes(StandardCharsets.UTF_8)).toString();
-            JSONObject receipt=api("GET","/api/dot-inbox/"+promptId,null,stop);
-            if(promptId.equals(receipt.optString("id"))&&Arrays.asList("queued","processing","complete").contains(receipt.optString("status"))){ClipStore.target(this,v.id,"Big Mac");continue;}
+            String promptId=promptId(b,v.id);
+            ClipStore.beginDot(this,v.id,promptId,b.created);
+            JSONObject receipt=api(this,"GET","/api/dot-inbox/"+promptId,null,stop);
+            if(promptId.equals(receipt.optString("id"))&&Arrays.asList("queued","processing","complete").contains(receipt.optString("status"))){ClipStore.dotReceipt(this,v.id,promptId,receipt);continue;}
             progress="Transcribing "+(i+1)+" of "+b.clips.size()+" for Big Mac";
             String transcript=transcriber.transcript(v.id);
             // Split on code point boundaries, never through a surrogate pair.
@@ -94,14 +122,14 @@ public class DotSendJob extends JobService {
             for(int part=0;part<count;part++){
                 int end=transcript.offsetByCodePoints(start,Math.min(4000,chars-part*4000));
                 progress="Sending prompt "+(i+1)+" of "+b.clips.size()+" · part "+(part+1)+"/"+count;
-                JSONObject result=api("POST","/api/dot-inbox/part",new JSONObject().put("id",promptId).put("recording",meta).put("index",part).put("count",count).put("text",transcript.substring(start,end)),stop);
+                JSONObject result=api(this,"POST","/api/dot-inbox/part",new JSONObject().put("id",promptId).put("recording",meta).put("index",part).put("count",count).put("text",transcript.substring(start,end)),stop);
                 if(!promptId.equals(result.optString("id")))throw new IOException("Inbox receipt could not be verified.");
                 String status=result.optString("status");
-                if(Arrays.asList("queued","processing","complete").contains(status))break;
+                if(Arrays.asList("queued","processing","complete").contains(status)){ClipStore.dotReceipt(this,v.id,promptId,result);break;}
                 if(!"assembling".equals(status)||part==count-1)throw new IOException("Inbox receipt could not be verified.");
                 start=end;
             }
-            ClipStore.target(this,v.id,"Big Mac");
+            ClipStore.dotReceipt(this,v.id,promptId,api(this,"GET","/api/dot-inbox/"+promptId,null,stop));
         }
         complete(b);
     }
