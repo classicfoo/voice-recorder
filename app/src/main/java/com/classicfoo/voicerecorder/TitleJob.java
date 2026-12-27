@@ -32,7 +32,7 @@ public class TitleJob extends JobService {
                 if(cancelled.get()||!configured(this))break;
                 if(v.manualTitle||"done".equals(v.titleState)||"failed".equals(v.titleState))continue;
                 if(v.bytes>10*1024*1024L){setError(v.id,"too-large");continue;}
-                try{process(v);}catch(Exception e){retry=true;setRetry(v.id);break;}
+                try{process(v);}catch(SecurityException e){setError(v.id,"auth");break;}catch(Exception e){retry=true;setRetry(v.id);break;}
             }
         }finally{active=false;if(!cancelled.get())jobFinished(p,retry);}},"voice-title");thread.start();return true;
     }
@@ -46,7 +46,7 @@ public class TitleJob extends JobService {
             if(upload!=null){c.setRequestMethod("POST");c.setDoOutput(true);c.setRequestProperty("Content-Type","audio/mp4");c.setRequestProperty("X-Recording-ID",id);c.setFixedLengthStreamingMode(upload.length());try(InputStream in=new FileInputStream(upload);OutputStream out=c.getOutputStream()){byte[] b=new byte[16384];for(int n;(n=in.read(b))!=-1;){if(cancelled.get())throw new InterruptedException();out.write(b,0,n);}}}
             int code=c.getResponseCode();
             if(code==404)return new JSONObject().put("status","missing");
-            if(code==401||code==403)throw new IOException("auth");
+            if(code==401||code==403)throw new SecurityException("auth");
             if(code<200||code>=300)throw new IOException("server");
             try(InputStream in=c.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){byte[] b=new byte[4096];for(int n;(n=in.read(b))!=-1;){out.write(b,0,n);if(out.size()>32768)throw new IOException("large response");}return new JSONObject(out.toString(StandardCharsets.UTF_8.name()));}
         }finally{c.disconnect();}
