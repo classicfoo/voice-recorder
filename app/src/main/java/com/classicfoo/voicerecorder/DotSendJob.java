@@ -32,7 +32,6 @@ public class DotSendJob extends JobService {
         Batch b=new Batch();b.id=UUID.randomUUID().toString();b.created=System.currentTimeMillis();
         for(String id:clips){if(!pending(c,id)&&ClipStore.read(c,id)!=null)b.clips.add(id);}
         if(b.clips.isEmpty())throw new IOException("Already queued");
-        if(b.clips.size()>20)throw new IOException("Select 20 recordings or fewer");
         save(c,b);schedule(c);
     }
     static void schedule(Context c){
@@ -52,7 +51,7 @@ public class DotSendJob extends JobService {
             for(Batch b:list(this)){if(stop.get())break;if(!"queued".equals(b.status))continue;
                 try{deliver(b,stop);}catch(Exception e){if(stop.get())break;
                     String msg=e instanceof IOException&&e.getMessage()!=null?e.getMessage():"Couldn't send recording. Originals retained.";
-                    boolean permanent=msg.contains("token")||msg.contains("under 10 MB")||msg.contains("no longer exists")||msg.contains("too long")||msg.contains("No readable speech")||msg.contains("Could not transcribe");
+                    boolean permanent=msg.contains("token")||msg.contains("4 hours")||msg.contains("no longer exists")||msg.contains("too long")||msg.contains("too large")||msg.contains("No readable speech")||msg.contains("Could not transcribe")||msg.contains("Inbox rejected");
                     b.status=permanent?"failed":"queued";b.error=msg;try{save(this,b);}catch(Exception ignored){}if(!permanent){retry=true;break;}
                 }
             }
@@ -68,7 +67,7 @@ public class DotSendJob extends JobService {
             if(body!=null){byte[] b=body.toString().getBytes(StandardCharsets.UTF_8);if(b.length>450000)throw new IOException("Batch is too long. Select fewer recordings.");c.setDoOutput(true);c.setFixedLengthStreamingMode(b.length);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(b);}}
             int code=c.getResponseCode();if(code==404)return new JSONObject().put("status","missing");
             if(code==401||code==403)throw new IOException("Check your title-service token in Settings.");
-            if(code==400)throw new IOException("Batch is too long or invalid. Select fewer recordings.");
+            if(code==400)throw new IOException("Inbox rejected the prompt part. Original retained.");
             if(code<200||code>=300)throw new IOException("Big Mac inbox is temporarily unavailable.");
             try(InputStream in=c.getInputStream();ByteArrayOutputStream out=new ByteArrayOutputStream()){
                 byte[] b=new byte[4096];for(int n;(n=in.read(b))!=-1;){out.write(b,0,n);if(out.size()>32768)throw new IOException("Invalid response");}return new JSONObject(out.toString(StandardCharsets.UTF_8.name()));}
@@ -77,17 +76,33 @@ public class DotSendJob extends JobService {
     private void deliver(Batch b,AtomicBoolean stop)throws Exception{
         JSONObject existing=api("GET","/api/dot-inbox/"+b.id,null,stop);
         if(!"missing".equals(existing.optString("status"))&&b.id.equals(existing.optString("id"))){complete(b);return;}
-        TranscriptClient transcriber=new TranscriptClient(this,stop);JSONArray notes=new JSONArray();int total=0;
+        TranscriptClient transcriber=new TranscriptClient(this,stop);
         for(int i=0;i<b.clips.size();i++){
             if(stop.get())throw new InterruptedIOException();
             ClipStore.Clip v=ClipStore.read(this,b.clips.get(i));if(v==null)throw new IOException("A recording no longer exists.");
+            String promptId=UUID.nameUUIDFromBytes((b.id+":"+v.id).getBytes(StandardCharsets.UTF_8)).toString();
+            JSONObject receipt=api("GET","/api/dot-inbox/"+promptId,null,stop);
+            if(promptId.equals(receipt.optString("id"))&&Arrays.asList("queued","processing","complete").contains(receipt.optString("status"))){ClipStore.target(this,v.id,"Big Mac");continue;}
             progress="Transcribing "+(i+1)+" of "+b.clips.size()+" for Big Mac";
-            String transcript=transcriber.transcript(v.id);total+=transcript.length();if(total>100000)throw new IOException("Batch is too long. Select fewer recordings.");
-            notes.put(new JSONObject().put("id",v.id).put("title",v.title).put("transcript",transcript).put("created",v.created).put("duration",v.duration));
+            String transcript=transcriber.transcript(v.id);
+            // Split on code point boundaries, never through a surrogate pair.
+            int chars=transcript.codePointCount(0,transcript.length());
+            int count=(chars+3999)/4000;
+            if(count>64)throw new IOException("Prompt is too large (over 256,000 characters). Original retained.");
+            JSONObject meta=new JSONObject().put("id",v.id).put("title",v.title).put("created",v.created).put("duration",v.duration);
+            int start=0;
+            for(int part=0;part<count;part++){
+                int end=transcript.offsetByCodePoints(start,Math.min(4000,chars-part*4000));
+                progress="Sending prompt "+(i+1)+" of "+b.clips.size()+" · part "+(part+1)+"/"+count;
+                JSONObject result=api("POST","/api/dot-inbox/part",new JSONObject().put("id",promptId).put("recording",meta).put("index",part).put("count",count).put("text",transcript.substring(start,end)),stop);
+                if(!promptId.equals(result.optString("id")))throw new IOException("Inbox receipt could not be verified.");
+                String status=result.optString("status");
+                if(Arrays.asList("queued","processing","complete").contains(status))break;
+                if(!"assembling".equals(status)||part==count-1)throw new IOException("Inbox receipt could not be verified.");
+                start=end;
+            }
+            ClipStore.target(this,v.id,"Big Mac");
         }
-        progress="Delivering "+b.clips.size()+" prompt(s) to Big Mac";
-        JSONObject result=api("POST","/api/dot-inbox",new JSONObject().put("id",b.id).put("recordings",notes),stop);
-        if(!b.id.equals(result.optString("id"))||!Arrays.asList("queued","processing","complete").contains(result.optString("status")))throw new IOException("Inbox receipt could not be verified.");
         complete(b);
     }
     private void complete(Batch b)throws Exception{for(String id:b.clips)ClipStore.target(this,id,"Big Mac");synchronized(LOCK){new AtomicFile(file(this,b.id)).delete();}}

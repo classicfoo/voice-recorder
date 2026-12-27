@@ -116,7 +116,7 @@ public class MainActivity extends Activity {
         if(needToken())return;
         ArrayList<String> chosen=new ArrayList<>(selected);
         try{DotSendJob.enqueue(this,chosen);selected.removeAll(chosen);renderList();toast("Queued "+chosen.size()+" prompt(s) for Big Mac");}
-        catch(Exception e){toast("Couldn't queue prompts. Choose 20 or fewer recordings that aren't already sending.");}
+        catch(Exception e){toast("Couldn't queue prompts. Select recordings that aren't already sending.");}
     }
     void prepareChatGPT(){
         if(needToken())return;ArrayList<String> chosen=new ArrayList<>(selected);
