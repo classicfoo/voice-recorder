@@ -26,7 +26,8 @@ public class MainActivity extends Activity {
     Button send,delete,selectAll,forwarded;
     MediaPlayer player;
     String playing="",lastSignature="";
-    boolean requesting,startInFlight=false;
+    boolean requesting,startInFlight=false,visible=false;
+    java.util.concurrent.atomic.AtomicBoolean transcriptCancel;
     final Runnable tick=new Runnable(){public void run(){refresh();ui.postDelayed(this,500);}};
     int dp(float n){return (int)(getResources().getDisplayMetrics().density*n+.5f);}
     TextView text(String s,int sp,int color){TextView t=new TextView(this);t.setText(s);t.setTextSize(sp);t.setTextColor(color);return t;}
@@ -50,9 +51,9 @@ public class MainActivity extends Activity {
         gap(root,8);line(root);gap(root,8);LinearLayout actions=linear(false);delete=button("Delete",false);delete.setTextColor(RED);delete.setOnClickListener(v->confirmDelete());actions.addView(delete,widthWeight(1));View spacer=new View(this);actions.addView(spacer,new LinearLayout.LayoutParams(dp(10),1));send=button("Send recordings",true);send.setOnClickListener(v->chooseDestination());actions.addView(send,widthWeight(2));root.addView(actions);
         refresh();TitleJob.schedule(this);
     }
-    @Override protected void onResume(){super.onResume();ui.removeCallbacks(tick);ui.post(tick);TitleJob.schedule(this);}
-    @Override protected void onPause(){ui.removeCallbacks(tick);super.onPause();}
-    @Override protected void onDestroy(){ui.removeCallbacks(tick);stopPlayer();super.onDestroy();}
+    @Override protected void onResume(){super.onResume();visible=true;ui.removeCallbacks(tick);ui.post(tick);TitleJob.schedule(this);}
+    @Override protected void onPause(){visible=false;ui.removeCallbacks(tick);super.onPause();}
+    @Override protected void onDestroy(){if(transcriptCancel!=null)transcriptCancel.set(true);ui.removeCallbacks(tick);stopPlayer();super.onDestroy();}
     boolean online(){ConnectivityManager m=getSystemService(ConnectivityManager.class);android.net.Network n=m.getActiveNetwork();NetworkCapabilities c=n==null?null:m.getNetworkCapabilities(n);return c!=null&&c.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)&&c.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED);}
     void refresh(){
         boolean active=RecordingService.active;
@@ -100,7 +101,38 @@ public class MainActivity extends Activity {
     void rename(ClipStore.Clip c){EditText field=new EditText(this);field.setSingleLine();field.setText(c.title);new AlertDialog.Builder(this).setTitle("Rename recording").setView(field).setNegativeButton("Cancel",null).setPositiveButton("Save",(d,w)->{String s=field.getText().toString().trim();if(s.isEmpty()||s.length()>100){toast("Use a title between 1 and 100 characters");return;}try{ClipStore.rename(this,c.id,s);refresh();}catch(Exception e){toast("Could not rename recording");}}).show();}
     void confirmDelete(){if(selected.isEmpty())return;ArrayList<String> list=new ArrayList<>(selected);int unforwarded=0;long bytes=0;for(ClipStore.Clip c:clips)if(list.contains(c.id)){if(c.target.isEmpty())unforwarded++;bytes+=c.bytes;}
         new AlertDialog.Builder(this).setTitle("Delete "+list.size()+" recordings?").setMessage("Free "+size(bytes)+". "+(unforwarded>0?unforwarded+" have not been forwarded. ":"Confirm that the recipients received any important recordings. ")+"This removes the files from this device.").setNegativeButton("Cancel",null).setPositiveButton("Delete",(dialog,w)->{stopPlayer();int removed=0;for(String id:list)if(ClipStore.remove(this,id))removed++;selected.clear();toast("Deleted "+removed+" recording(s)");refresh();}).show();}
-    void chooseDestination(){if(!online()||selected.isEmpty()){toast("Connect to the internet and select recordings");return;}new AlertDialog.Builder(this).setTitle("Choose destination").setItems(new String[]{"ChatGPT","Big Mac (Dot)"},(d,i)->{if(i==0)share("ChatGPT",false);else{String mail=TitleJob.prefs(this).getString("dot_email","");if(mail.isEmpty()){new AlertDialog.Builder(this).setTitle("Share to Big Mac").setMessage("Choose your Dot in the Android share sheet if available, or configure Dotmail in Settings for a direct addressed email draft. The recording remains on your device.").setNegativeButton("Cancel",null).setNeutralButton("Settings",(x,y)->settings()).setPositiveButton("Share sheet",(x,y)->share("Big Mac",false)).show();}else share("Big Mac",true);}}).setNegativeButton("Cancel",null).show();}
+    void chooseDestination(){if(!online()||selected.isEmpty()){toast("Connect to the internet and select recordings");return;}new AlertDialog.Builder(this).setTitle("Choose destination").setItems(new String[]{"ChatGPT","Big Mac (Dot)"},(d,i)->{if(i==0)share("ChatGPT",false);else{String mail=TitleJob.prefs(this).getString("dot_email","");if(mail.isEmpty()){new AlertDialog.Builder(this).setTitle("Share to Big Mac").setMessage("Big Mac cannot read M4A email attachments. Recorder will transcribe the selected audio on your private VPS and share the resulting text. Configure Dotmail in Settings for a directly addressed email draft.").setNegativeButton("Cancel",null).setNeutralButton("Settings",(x,y)->settings()).setPositiveButton("Share transcript",(x,y)->transcribeForDot(false)).show();}else transcribeForDot(true);}}).setNegativeButton("Cancel",null).show();}
+    void transcribeForDot(boolean email){
+        if(!online()){toast("Connect to the internet first");return;}
+        if(TitleJob.prefs(this).getString("title_token","").trim().length()<24){
+            new AlertDialog.Builder(this).setTitle("Voice-title service required").setMessage("Dotmail accepts text but not M4A. Enter the access token in Settings to transcribe the selected recordings before sharing.").setNegativeButton("Cancel",null).setPositiveButton("Settings",(d,w)->settings()).show();return;
+        }
+        ArrayList<String> chosen=new ArrayList<>(selected);if(chosen.isEmpty())return;
+        new AlertDialog.Builder(this).setTitle("Prepare transcripts for Big Mac").setMessage("The selected recordings will be transcribed on your private VPS. Only the resulting text is passed to Big Mac in a draft for you to review. Original recordings stay on this device.").setNegativeButton("Cancel",null).setPositiveButton("Transcribe",(d,w)->prepareDot(chosen,email)).show();
+    }
+    void prepareDot(ArrayList<String> chosen,boolean email){
+        if(transcriptCancel!=null&&!transcriptCancel.get()){toast("Transcription already running.");return;}
+        java.util.concurrent.atomic.AtomicBoolean cancel=new java.util.concurrent.atomic.AtomicBoolean(false);transcriptCancel=cancel;
+        ProgressDialog progress=new ProgressDialog(this);progress.setTitle("Preparing transcripts");progress.setMessage("Connecting to your VPS…");progress.setIndeterminate(true);progress.setCancelable(true);progress.setOnCancelListener(d->cancel.set(true));progress.show();
+        new Thread(()->{
+            try{
+                TranscriptClient client=new TranscriptClient(this,cancel);
+                StringBuilder body=new StringBuilder("Please summarise these transcribed voice recordings.\n");
+                for(int i=0;i<chosen.size();i++){if(cancel.get())throw new InterruptedException();String id=chosen.get(i);ClipStore.Clip clip=ClipStore.read(this,id);if(clip==null)throw new java.io.IOException("A selected recording no longer exists.");String title=clip.title;int n=i+1;runOnUiThread(()->{if(progress.isShowing())progress.setMessage("Transcribing "+n+" of "+chosen.size()+": "+title);});
+                    String transcript=client.transcript(id);body.append("\n--- ").append(title).append(" ---\n").append(transcript).append("\n");
+                    if(body.length()>100000)throw new java.io.IOException("Select fewer recordings; the transcript is too long for one message.");
+                }
+                runOnUiThread(()->{if(progress.isShowing())progress.dismiss();transcriptCancel=null;if(!cancel.get()&&!isFinishing()&&!isDestroyed()&&visible)shareDotText(chosen,body.toString(),email);else if(!cancel.get())toast("Transcripts ready. Tap Send again to share.");});
+            }catch(Exception ex){String message=ex instanceof InterruptedException||cancel.get()?"Transcription cancelled. Originals are retained.":(ex instanceof java.io.IOException&&ex.getMessage()!=null?ex.getMessage():"Couldn't prepare transcripts. Originals are retained.");runOnUiThread(()->{if(progress.isShowing())progress.dismiss();transcriptCancel=null;if(!isFinishing()&&!isDestroyed())toast(message);});}
+        },"dot-transcription").start();
+    }
+    void shareDotText(ArrayList<String> chosen,String body,boolean email){
+        Intent intent=new Intent(Intent.ACTION_SEND);intent.setType("text/plain");intent.putExtra(Intent.EXTRA_SUBJECT,"Voice recording transcripts");intent.putExtra(Intent.EXTRA_TEXT,body);
+        if(email){intent.putExtra(Intent.EXTRA_EMAIL,new String[]{TitleJob.prefs(this).getString("dot_email","")});intent.setPackage("com.google.android.gm");}
+        try{if(intent.getPackage()!=null&&intent.resolveActivity(getPackageManager())!=null)startActivity(intent);else{intent.setPackage(null);startActivity(Intent.createChooser(intent,"Share transcript with Big Mac"));}
+            new AlertDialog.Builder(this).setTitle("Confirm handoff").setMessage("After sending the transcripts to Big Mac, mark them forwarded. Originals remain on your device.").setNegativeButton("Not yet",null).setPositiveButton("Mark forwarded",(d,w)->{for(String id:chosen)try{ClipStore.target(this,id,"Big Mac");}catch(Exception ignored){}selected.removeAll(chosen);refresh();}).show();
+        }catch(Exception e){toast("No compatible share activity. Transcripts and originals remain on your device.");}
+    }
     void share(String target,boolean email){ArrayList<String> chosen=new ArrayList<>(selected);ArrayList<Uri> uris=new ArrayList<>();StringBuilder names=new StringBuilder();long bytes=0;for(ClipStore.Clip c:clips)if(chosen.contains(c.id)){uris.add(AudioProvider.uri(c.id));names.append("\n").append(c.title);bytes+=c.bytes;}
         if(uris.isEmpty())return;if(!email&&bytes>5*1024*1024L)toast("Large audio attachments may exceed ChatGPT mobile limits.");if(uris.size()>20){toast("Select 20 recordings or fewer");return;}
         Intent intent=new Intent(uris.size()==1?Intent.ACTION_SEND:Intent.ACTION_SEND_MULTIPLE);intent.setType("audio/mp4");intent.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);ClipData data=ClipData.newUri(getContentResolver(),"Voice recording",uris.get(0));for(int i=1;i<uris.size();i++)data.addItem(new ClipData.Item(uris.get(i)));intent.setClipData(data);
