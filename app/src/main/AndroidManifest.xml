@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
+    <queries><package android:name="com.openai.chatgpt"/><package android:name="com.google.android.gm"/></queries>
+    <application android:allowBackup="false" android:label="Recorder" android:icon="@drawable/ic_recorder" android:theme="@style/AppTheme" android:usesCleartextTraffic="false" android:supportsRtl="true">
+        <activity android:name=".MainActivity" android:exported="true" android:screenOrientation="portrait">
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity>
+        <service android:name=".RecordingService" android:foregroundServiceType="microphone" android:exported="false"/>
+        <service android:name=".TitleJob" android:permission="android.permission.BIND_JOB_SERVICE" android:exported="true"/>
+        <provider android:name=".AudioProvider" android:authorities="com.classicfoo.voicerecorder.files" android:exported="false" android:grantUriPermissions="true"/>
+    </application>
+</manifest>
