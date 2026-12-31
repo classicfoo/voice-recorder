@@ -10,7 +10,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.*;
 import java.util.concurrent.atomic.AtomicBoolean;
 
-/** Durable background queue. A destination tap is the only send action. */
+/** Durable background queue. Newly finalised recordings are queued individually for Big Mac. */
 public class DotSendJob extends JobService {
     static final int JOB=49202;
     static final Object LOCK=new Object();
@@ -30,11 +30,20 @@ public class DotSendJob extends JobService {
     static boolean configured(Context c){return TitleJob.prefs(c).getString("title_token","").trim().length()>=24;}
     static Set<String> pendingIds(Context c){Set<String> ids=new HashSet<>();for(Batch b:list(c))ids.addAll(b.clips);return ids;}
     static boolean pending(Context c,String clipId){return pendingIds(c).contains(clipId);}
-    static void enqueue(Context c,ArrayList<String> clips)throws Exception{
-        Batch b=new Batch();b.id=UUID.randomUUID().toString();b.created=System.currentTimeMillis();
-        for(String id:clips){if(!pending(c,id)&&ClipStore.read(c,id)!=null)b.clips.add(id);}
-        if(b.clips.isEmpty())throw new IOException("Already queued");
-        save(c,b);for(String id:b.clips)ClipStore.beginDot(c,id,promptId(b,id),b.created);schedule(c);
+    // Only new recordings explicitly made in this auto-delivery version are eligible.
+    // A deterministic batch ID preserves idempotency across process death and retries.
+    static void recoverNew(Context c){
+        synchronized(LOCK){
+            Set<String> pending=pendingIds(c);
+            for(ClipStore.Clip v:ClipStore.list(c)){
+                if(!AutoDelivery.shouldQueue(v.autoSend,v.target,v.dotPromptId,pending.contains(v.id)))continue;
+                Batch b=new Batch();
+                b.id=AutoDelivery.batchId(v.id);
+                b.created=System.currentTimeMillis();b.clips.add(v.id);
+                try{save(c,b);ClipStore.beginDot(c,v.id,promptId(b,v.id),b.created);}
+                catch(Exception ignored){/* Audio and delivery intent remain on device. */}
+            }
+        }
     }
     static String promptId(Batch b,String id){return UUID.nameUUIDFromBytes((b.id+":"+id).getBytes(StandardCharsets.UTF_8)).toString();}
     // Poll only while the Recorder UI is visible; server completion time is durable.
@@ -62,28 +71,31 @@ public class DotSendJob extends JobService {
     }
     static void retry(Context c){for(Batch b:list(c))if("failed".equals(b.status))try{b.status="queued";b.error="";save(c,b);for(String id:b.clips)ClipStore.beginDot(c,id,promptId(b,id),b.created);}catch(Exception ignored){}schedule(c);}
     static void cancelFailed(Context c){synchronized(LOCK){for(Batch b:list(c))if("failed".equals(b.status))new AtomicFile(file(c,b.id)).delete();}}
-    static String status(Context c){int count=0,failed=0;String error="";for(Batch b:list(c)){count+=b.clips.size();if("failed".equals(b.status)){failed++;error=b.error;}}if(count==0)return "";return failed>0?error+" · Retry or clear failed sends":active&&!progress.isEmpty()?progress:count+" prompt(s) waiting to send to Big Mac";}
+    static String status(Context c){int count=0,failed=0;String error="";for(Batch b:list(c)){count+=b.clips.size();if("failed".equals(b.status)){failed++;error=b.error;}}if(count==0)return "";return !configured(c)?"Set up delivery in Settings":failed>0?error:active&&!progress.isEmpty()?progress:count+" waiting to send";}
     @Override public boolean onStartJob(JobParameters p){
         if(!configured(this))return false;
+        recoverNew(this);
         cancelled=new AtomicBoolean(false);AtomicBoolean stop=cancelled;active=true;
         thread=new Thread(()->{boolean retry=false;try{
             for(Batch b:list(this)){if(stop.get())break;if(!"queued".equals(b.status))continue;
                 try{deliver(b,stop);}catch(Exception e){if(stop.get())break;
                     String msg=e instanceof IOException&&e.getMessage()!=null?e.getMessage():"Couldn't send recording. Originals retained.";
                     boolean permanent=msg.contains("token")||msg.contains("4 hours")||msg.contains("no longer exists")||msg.contains("too long")||msg.contains("too large")||msg.contains("No readable speech")||msg.contains("Could not transcribe")||msg.contains("Inbox rejected");
-                    b.status=permanent?"failed":"queued";b.error=msg;try{save(this,b);if(permanent)for(String id:b.clips)ClipStore.dotFailed(this,id,promptId(b,id));}catch(Exception ignored){}if(!permanent){retry=true;break;}
+                    b.status=permanent?"failed":"queued";b.error=msg;try{save(this,b);if(permanent)for(String id:b.clips)ClipStore.dotFailed(this,id,promptId(b,id));}catch(Exception ignored){}if(!permanent)retry=true;
                 }
             }
-        }finally{active=false;progress="";if(!stop.get()){if(!retry)for(Batch b:list(this))if("queued".equals(b.status)){retry=true;break;}jobFinished(p,retry);}}},"direct-dot-inbox");thread.start();return true;
+        }finally{active=false;progress="";if(!stop.get()){if(!retry)for(Batch b:list(this))if("queued".equals(b.status)){retry=true;break;}jobFinished(p,retry);
+            // Cover a new clip finalised while this job was winding down.
+            new android.os.Handler(android.os.Looper.getMainLooper()).postDelayed(()->schedule(this),1000);}}},"direct-dot-inbox");thread.start();return true;
     }
     @Override public boolean onStopJob(JobParameters p){if(cancelled!=null)cancelled.set(true);if(thread!=null)thread.interrupt();active=false;return true;}
     private static JSONObject api(Context context,String method,String path,JSONObject body,AtomicBoolean stop)throws Exception{
         if(stop.get())throw new InterruptedIOException();
         HttpURLConnection c=(HttpURLConnection)new URL(TitleJob.BASE+path).openConnection();
         c.setInstanceFollowRedirects(false);c.setConnectTimeout(15000);c.setReadTimeout(30000);c.setRequestMethod(method);
-        c.setRequestProperty("Authorization","Bearer "+TitleJob.prefs(context).getString("title_token","").trim());c.setRequestProperty("User-Agent","ClassicfooVoiceRecorder/1.4");c.setRequestProperty("Accept","application/json");
+        c.setRequestProperty("Authorization","Bearer "+TitleJob.prefs(context).getString("title_token","").trim());c.setRequestProperty("User-Agent","ClassicfooVoiceRecorder/1.5");c.setRequestProperty("Accept","application/json");
         try{
-            if(body!=null){byte[] b=body.toString().getBytes(StandardCharsets.UTF_8);if(b.length>450000)throw new IOException("Batch is too long. Select fewer recordings.");c.setDoOutput(true);c.setFixedLengthStreamingMode(b.length);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(b);}}
+            if(body!=null){byte[] b=body.toString().getBytes(StandardCharsets.UTF_8);if(b.length>450000)throw new IOException("Prompt part is too long. Original retained.");c.setDoOutput(true);c.setFixedLengthStreamingMode(b.length);c.setRequestProperty("Content-Type","application/json");try(OutputStream out=c.getOutputStream()){out.write(b);}}
             int code=c.getResponseCode();if(code==404)return new JSONObject().put("status","missing");
             if(code==401||code==403)throw new IOException("Check your title-service token in Settings.");
             if(code==400)throw new IOException("Inbox rejected the prompt part. Original retained.");

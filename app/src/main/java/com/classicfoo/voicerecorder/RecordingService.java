@@ -43,8 +43,11 @@ public class RecordingService extends Service {
         boolean stopped=false;try{recorder.stop();stopped=true;}catch(Exception e){error="Recording could not be finalised; an unfinished file was retained.";}finally{release();}
         if(stopped&&temp!=null&&temp.isFile())try{
             long duration;try(MediaMetadataRetriever m=new MediaMetadataRetriever()){m.setDataSource(temp.getAbsolutePath());duration=Long.parseLong(m.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION));}
-            File f=ClipStore.audio(this,id);if(duration<=0||!temp.renameTo(f))throw new IOException("save");
-            ClipStore.save(this,new ClipStore.Clip(id,startedWall,duration,f.length()));TitleJob.schedule(this);
+            File f=ClipStore.audio(this,id);if(duration<=0)throw new IOException("save");
+            // Save the intent to deliver before finalising the local audio.
+            ClipStore.Clip clip=new ClipStore.Clip(id,startedWall,duration,temp.length());clip.autoSend=true;
+            ClipStore.save(this,clip);if(!temp.renameTo(f))throw new IOException("save");
+            DotSendJob.recoverNew(this);DotSendJob.schedule(this);TitleJob.schedule(this);
         }catch(Exception e){error="Recording could not be indexed; the source audio is retained.";}
         stopForeground(STOP_FOREGROUND_REMOVE);stopSelf();
     }

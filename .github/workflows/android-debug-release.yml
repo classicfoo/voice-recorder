@@ -41,6 +41,12 @@ jobs:
           java-version: '17'
           cache: gradle
 
+      - name: Verify automatic queue policy
+        run: |
+          mkdir -p /tmp/recorder-tests
+          javac -d /tmp/recorder-tests app/src/main/java/com/classicfoo/voicerecorder/AutoDelivery.java tests/AutoDeliveryTest.java
+          java -cp /tmp/recorder-tests com.classicfoo.voicerecorder.AutoDeliveryTest
+
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
         with:

@@ -118,12 +118,13 @@ final class TranscriptClient {
                 return t;
             }
             if("error".equals(status)){
-                if(allowSilence&&"no-speech".equals(result.optString("error")))return "";
-                throw new IOException("Could not transcribe the recording. The original is still on your device.");
+                if("no-speech".equals(result.optString("error"))){if(allowSilence)return "";throw new IOException("No readable speech transcript returned.");}
+                if("recording-over-20-minutes".equals(result.optString("error")))throw new IOException("Recording part is too long. Original retained.");
+                throw new IOException("Transcription temporarily failed. Original retained; will retry.");
             }
             if("missing".equals(status))throw new IOException("The transcription job expired. Please try again.");
             Thread.sleep(3000);result=request("GET","/api/transcript/"+job,null,job);
         }
-        throw new IOException("Transcription is still running. Try Send again later.");
+        throw new IOException("Transcription is still running. Will retry automatically.");
     }
 }
